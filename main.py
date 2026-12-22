@@ -143,6 +143,120 @@ def get_vehicle_manager():
     return vehicle_manager
 
 
+
+# =========================
+# Sanitized Kia error reporting
+# =========================
+# Only Kia's "status" object fields are ever surfaced. Response headers, cookies,
+# tokens, credentials, emails and phone numbers are never logged or returned.
+_KIA_STATUS_FIELDS = ("statusCode", "errorType", "errorCode", "errorMessage")
+
+
+def _redact_kia_text(value):
+    import re
+    text = str(value)[:300]
+    text = re.sub(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}", "[redacted-email]", text)
+    text = re.sub(r"\+?\d[\d\s().-]{6,}\d", "[redacted-number]", text)
+    text = re.sub(r"[A-Za-z0-9_+/=-]{24,}", "[redacted-token]", text)
+    for secret in (USERNAME, PASSWORD, PIN, SECRET_KEY):
+        if secret and len(str(secret)) >= 3:
+            text = text.replace(str(secret), "[redacted]")
+    return text
+
+
+def _find_kia_status(obj, depth=0):
+    if depth > 4:
+        return None
+    if isinstance(obj, dict):
+        status = obj.get("status")
+        if isinstance(status, dict) and any(k in status for k in _KIA_STATUS_FIELDS):
+            return status
+        for v in obj.values():
+            found = _find_kia_status(v, depth + 1)
+            if found is not None:
+                return found
+    return None
+
+
+def kia_error_summary(exc):
+    """Extract only Kia's status fields from an exception chain."""
+    import re
+    summary = {}
+    decoder = json.JSONDecoder()
+    seen = set()
+    current = exc
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        resp = getattr(current, "response", None)
+        http_status = getattr(resp, "status_code", None)
+        if isinstance(http_status, int) and "kia_http_status" not in summary:
+            summary["kia_http_status"] = http_status
+        texts = [str(current)]
+        body = getattr(resp, "text", None)
+        if isinstance(body, str):
+            texts.append(body)
+        for text in texts:
+            # Cut off anything from the library's "headers ..." / "cookies ..." dump.
+            cut = len(text)
+            for marker in (" headers ", " cookies ", "Headers:"):
+                idx = text.find(marker)
+                if idx != -1:
+                    cut = min(cut, idx)
+            text = text[:cut]
+            if "kia_error_code" not in summary and "kia_status_code" not in summary:
+                for m in re.finditer(r"\{", text):
+                    try:
+                        obj, _ = decoder.raw_decode(text, m.start())
+                    except ValueError:
+                        continue
+                    status = _find_kia_status(obj)
+                    if status is None and isinstance(obj, dict) and any(
+                        k in obj for k in ("statusCode", "errorCode", "errorMessage")
+                    ):
+                        status = obj
+                    if status is None:
+                        continue
+                    if "statusCode" in status:
+                        summary["kia_status_code"] = status.get("statusCode")
+                    if "errorType" in status:
+                        summary["kia_error_type"] = status.get("errorType")
+                    if "errorCode" in status:
+                        summary["kia_error_code"] = status.get("errorCode")
+                    if status.get("errorMessage") not in (None, ""):
+                        summary["kia_error_message"] = _redact_kia_text(status.get("errorMessage"))
+                    break
+            if "kia_error_message" not in summary:
+                m = re.search(r"(?:OTP verification failed|Invalid Email or Password):\s*(.+)$", text.strip())
+                if m and m.group(1).strip():
+                    summary["kia_error_message"] = _redact_kia_text(m.group(1).strip())
+        current = current.__cause__ or current.__context__
+    for key in ("kia_status_code", "kia_error_type", "kia_error_code"):
+        if key in summary and not isinstance(summary[key], (int, float, str, type(None))):
+            summary.pop(key)
+        elif isinstance(summary.get(key), str):
+            summary[key] = _redact_kia_text(summary[key])[:40]
+    return summary
+
+
+def _kia_failure(exc, where, message):
+    summary = {}
+    try:
+        summary = kia_error_summary(exc)
+    except Exception:
+        summary = {}
+    print("Kia error summary: " + json.dumps({
+        "where": where,
+        "exception_type": type(exc).__name__,
+        **summary,
+    }))
+    return jsonify({
+        "status": "error",
+        "error_type": type(exc).__name__,
+        "message": message,
+        **summary,
+    }), 502
+
+
 # =========================
 # Helper Functions
 # =========================
@@ -825,11 +939,9 @@ def kia_otp_start():
     except SetupRequired as e:
         return _handle_setup_required(e)
     except Exception as e:
-        return jsonify({
-            "status": "error",
-            "error_type": type(e).__name__,
-            "message": "Kia login failed. Check KIA_USERNAME / KIA_PASSWORD in Vercel.",
-        }), 502
+        return _kia_failure(
+            e, "/otp_start", "Kia login failed. Check KIA_USERNAME / KIA_PASSWORD in Vercel."
+        )
 
 
 @app.route("/otp_send", methods=["POST"])
@@ -861,11 +973,9 @@ def kia_otp_send():
     except SetupRequired as e:
         return _handle_setup_required(e)
     except Exception as e:
-        return jsonify({
-            "status": "error",
-            "error_type": type(e).__name__,
-            "message": "Could not send the OTP. Run POST /otp_start again.",
-        }), 502
+        return _kia_failure(
+            e, "/otp_send", "Could not send the OTP. Run POST /otp_start again."
+        )
 
 
 @app.route("/otp_verify", methods=["POST"])
@@ -907,11 +1017,9 @@ def kia_otp_verify():
     except SetupRequired as e:
         return _handle_setup_required(e)
     except Exception as e:
-        return jsonify({
-            "status": "error",
-            "error_type": type(e).__name__,
-            "message": "OTP verification failed. Check the newest code, or run POST /otp_start again.",
-        }), 502
+        return _kia_failure(
+            e, "/otp_verify", "OTP verification failed. Check the newest code, or run POST /otp_start again."
+        )
 
 
 @app.route("/redis_status", methods=["GET"])
