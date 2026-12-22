@@ -33,94 +33,139 @@ VEHICLE_ID = os.environ.get("VEHICLE_ID")  # Optional
 KIA_REFRESH_TOKEN = os.environ.get("KIA_REFRESH_TOKEN")
 KIA_DEVICE_ID = os.environ.get("KIA_DEVICE_ID")
 
-missing = []
-if not USERNAME:
-    missing.append("KIA_USERNAME")
-if not PASSWORD:
-    missing.append("KIA_PASSWORD")
-if not PIN:
-    missing.append("KIA_PIN")
-if not SECRET_KEY:
-    missing.append("SECRET_KEY")
-
-if missing:
-    raise ValueError(f"Missing environment variables: {', '.join(missing)}")
 
 # =========================
-# Redis Connection
+# Redis Connection (lazy, never crashes startup)
 # =========================
-REDIS_URL = os.environ.get("KV_REST_API_URL")
-REDIS_TOKEN = os.environ.get("KV_REST_API_TOKEN")
+REDIS_URL = os.environ.get("KV_REST_API_URL") or os.environ.get("UPSTASH_REDIS_REST_URL")
+REDIS_TOKEN = os.environ.get("KV_REST_API_TOKEN") or os.environ.get("UPSTASH_REDIS_REST_TOKEN")
 
 redis_client = None
 
 if REDIS_URL and REDIS_TOKEN:
-    redis_client = Redis(
-        url=REDIS_URL,
-        token=REDIS_TOKEN
-    )
+    try:
+        redis_client = Redis(url=REDIS_URL, token=REDIS_TOKEN)
+    except Exception as e:  # bad URL etc.
+        print(f"Redis client init failed: {type(e).__name__}")
+        redis_client = None
 
-# =========================
-# Load Kia Credentials
-# =========================
-saved_token = None
+CREDENTIALS_KEY = "kia:auth:credentials"
+OTP_PENDING_KEY = "kia:auth:otp_pending"
 
-if redis_client is None:
-    raise RuntimeError("Redis must be configured for Kia authentication")
 
-try:
-    stored = redis_client.get("kia:auth:credentials")
+class SetupRequired(Exception):
+    """Raised when the deployment is not configured enough to talk to Kia."""
 
+    def __init__(self, message, details=None, status_code=503):
+        super().__init__(message)
+        self.message = message
+        self.details = details or {}
+        self.status_code = status_code
+
+
+def _is_placeholder(value):
+    return (not value) or str(value).startswith("REPLACE_WITH_")
+
+
+def config_report():
+    missing = [
+        name for name, val in (
+            ("KIA_USERNAME", USERNAME),
+            ("KIA_PASSWORD", PASSWORD),
+            ("KIA_PIN", PIN),
+            ("SECRET_KEY", SECRET_KEY),
+        )
+        if _is_placeholder(val)
+    ]
+    return {
+        "kia_credentials_configured": not any(
+            n in missing for n in ("KIA_USERNAME", "KIA_PASSWORD", "KIA_PIN")
+        ),
+        "secret_key_configured": "SECRET_KEY" not in missing,
+        "placeholder_or_missing_env": missing,
+        "redis_configured": redis_client is not None,
+    }
+
+
+def _require_config(need_redis=True):
+    report = config_report()
+    problems = []
+    if report["placeholder_or_missing_env"]:
+        problems.append(
+            "Replace placeholder/missing environment variables in Vercel: "
+            + ", ".join(report["placeholder_or_missing_env"])
+        )
+    if need_redis and redis_client is None:
+        problems.append(
+            "Attach an Upstash Redis store to this Vercel project "
+            "(needs KV_REST_API_URL and KV_REST_API_TOKEN) and redeploy"
+        )
+    if problems:
+        raise SetupRequired("Setup incomplete.", {"problems": problems, **report})
+
+
+def _load_stored_credentials():
+    """Return (refresh_token, device_id) from Redis, or (None, None)."""
+    if redis_client is None:
+        return None, None
+    stored = redis_client.get(CREDENTIALS_KEY)
     if isinstance(stored, str):
-        stored = json.loads(stored)
-
+        try:
+            stored = json.loads(stored)
+        except ValueError:
+            stored = None
     if not isinstance(stored, dict):
-        raise RuntimeError("Kia credentials missing from Redis")
-
-    refresh_token = stored.get("refresh_token")
-    device_id = stored.get("device_id")
-
-    if not refresh_token or not device_id:
-        raise RuntimeError("Incomplete Kia credentials in Redis")
-
-    saved_token = Token(
-        username=USERNAME,
-        password=PASSWORD,
-        access_token="",
-        refresh_token=refresh_token,
-        device_id=device_id,
-        valid_until=dt.datetime.min.replace(tzinfo=dt.timezone.utc),
-        pin=str(PIN),
-    )
-
-except Exception as e:
-    raise RuntimeError(
-        "Unable to load Kia authentication credentials from Redis"
-    ) from e
+        return None, None
+    return stored.get("refresh_token"), stored.get("device_id")
 
 
-vehicle_manager = VehicleManager(
-    region=3,  # USA
-    brand=1,   # Kia
-    username=USERNAME,
-    password=PASSWORD,
-    pin=str(PIN),
-    token=saved_token,
-)
+def _session_saved():
+    try:
+        rt, did = _load_stored_credentials()
+        return bool(rt and did)
+    except Exception:
+        return False
 
-import hyundai_kia_connect_api
+
+vehicle_manager = None
+
+
+def get_vehicle_manager():
+    global vehicle_manager
+    if vehicle_manager is None:
+        vehicle_manager = VehicleManager(
+            region=3,  # USA
+            brand=1,   # Kia
+            username=USERNAME or "",
+            password=PASSWORD or "",
+            pin=str(PIN or ""),
+        )
+    return vehicle_manager
+
 
 # =========================
 # Helper Functions
 # =========================
 def authorize_request():
-    return request.headers.get("Authorization") == SECRET_KEY
+    # Fail closed if SECRET_KEY is unset. A REPLACE_WITH_ placeholder still has to
+    # be sent exactly, so unauthenticated callers always get 401.
+    if not SECRET_KEY:
+        return False
+    header = (request.headers.get("Authorization") or "").strip()
+    if not header:
+        return False
+    import hmac
+    if hmac.compare_digest(header.encode(), SECRET_KEY.encode()):
+        return True
+    if header.lower().startswith("bearer "):
+        return hmac.compare_digest(header[7:].strip().encode(), SECRET_KEY.encode())
+    return False
 
 def ensure_authenticated():
-    if redis_client is None:
-        raise RuntimeError("Redis is unavailable")
+    _require_config()
+    vehicle_manager = get_vehicle_manager()
 
-    credentials_key = "kia:auth:credentials"
+    credentials_key = CREDENTIALS_KEY
     lock_key = "kia:auth:refresh_lock"
     lock_id = str(uuid.uuid4())
 
@@ -128,14 +173,19 @@ def ensure_authenticated():
     # the same Kia credentials.
     acquired = False
 
-    for attempt in range(10):
-        acquired = bool(
-            redis_client.set(lock_key, lock_id, nx=True, ex=120)
+    try:
+        for attempt in range(10):
+            acquired = bool(
+                redis_client.set(lock_key, lock_id, nx=True, ex=120)
+            )
+            if acquired:
+                break
+            time.sleep(0.5)
+    except Exception as e:
+        raise SetupRequired(
+            "Could not reach Upstash Redis. Check KV_REST_API_URL / KV_REST_API_TOKEN.",
+            {"error_type": type(e).__name__},
         )
-        if acquired:
-            break
-        time.sleep(0.5)
-
     if not acquired:
         raise RuntimeError("Kia authentication refresh is busy")
 
@@ -146,24 +196,32 @@ def ensure_authenticated():
             stored = json.loads(stored)
 
         if not isinstance(stored, dict):
-            raise RuntimeError("Invalid Kia credentials in Redis")
+            raise SetupRequired(
+                "No saved Kia session in Redis. Complete the one-time OTP login first.",
+                {"next_step": "POST /otp_start, then POST /otp_send, then POST /otp_verify with the code."},
+                status_code=409,
+            )
 
         refresh_token = stored.get("refresh_token")
         device_id = stored.get("device_id")
 
         if not refresh_token or not device_id:
-            raise RuntimeError("Incomplete Kia credentials in Redis")
+            raise SetupRequired(
+                "Saved Kia session in Redis is incomplete. Redo the one-time OTP login.",
+                {"next_step": "POST /otp_start, then POST /otp_send, then POST /otp_verify with the code."},
+                status_code=409,
+            )
 
         # Reload the latest saved credentials, even if this
         # Vercel instance was initialized earlier.
-        current_token = vehicle_manager.token
+        current_token = get_vehicle_manager().token
 
         if (
             current_token is None
             or current_token.refresh_token != refresh_token
             or current_token.device_id != device_id
         ):
-            vehicle_manager.token = Token(
+            get_vehicle_manager().token = Token(
                 username=USERNAME,
                 password=PASSWORD,
                 access_token="",
@@ -174,12 +232,12 @@ def ensure_authenticated():
                 ),
                 pin=str(PIN),
             )
-            vehicle_manager.vehicles = {}
+            get_vehicle_manager().vehicles = {}
 
         # Authenticate using the newest saved credentials.
-        vehicle_manager.check_and_refresh_token()
+        get_vehicle_manager().check_and_refresh_token()
 
-        updated = vehicle_manager.token
+        updated = get_vehicle_manager().token
 
         if not updated or not updated.refresh_token or not updated.device_id:
             raise RuntimeError("Kia returned incomplete credentials")
@@ -218,7 +276,7 @@ def refresh_and_sync():
     Refresh token and sync vehicle state
     """
     ensure_authenticated()
-    vehicle_manager.update_all_vehicles_with_cached_state()
+    get_vehicle_manager().update_all_vehicles_with_cached_state()
 
 
 def get_vehicle_id():
@@ -229,7 +287,7 @@ def get_vehicle_id():
     if VEHICLE_ID:
         return VEHICLE_ID
 
-    vehicles = vehicle_manager.vehicles
+    vehicles = get_vehicle_manager().vehicles
     if not vehicles:
         raise ValueError("No vehicles found on the Kia account.")
 
@@ -250,16 +308,37 @@ def log_request_info():
 # =========================
 @app.route("/", methods=["GET"])
 def root():
+    report = config_report()
+    redis_ok = False
+    session_saved = False
+    if redis_client is not None:
+        try:
+            redis_ok = bool(redis_client.ping())
+            session_saved = _session_saved() if redis_ok else False
+        except Exception:
+            redis_ok = False
+    ready = (
+        report["kia_credentials_configured"]
+        and report["secret_key_configured"]
+        and redis_ok
+        and session_saved
+    )
     return jsonify({
         "status": "OK",
-        "service": "Kia Vehicle Control API"
+        "service": "Kia Vehicle Control API",
+        "ready_for_commands": ready,
+        "setup": {
+            **report,
+            "redis_reachable": redis_ok,
+            "kia_session_saved": session_saved,
+        },
     }), 200
 
 
 @app.route("/auth_status", methods=["GET"])
 def auth_status():
     if not authorize_request():
-        return jsonify({"error": "Unauthorized"}), 403
+        return jsonify({"error": "Unauthorized"}), 401
 
     try:
         ensure_authenticated()
@@ -275,6 +354,8 @@ def auth_status():
             "message": str(e)
         }), 401
 
+    except SetupRequired as e:
+        return _handle_setup_required(e)
     except Exception as e:
         return jsonify({
             "status": "authentication_failed",
@@ -286,12 +367,12 @@ def auth_status():
 @app.route("/list_vehicles", methods=["GET"])
 def list_vehicles():
     if not authorize_request():
-        return jsonify({"error": "Unauthorized"}), 403
+        return jsonify({"error": "Unauthorized"}), 401
 
     try:
         refresh_and_sync()
 
-        vehicles = vehicle_manager.vehicles
+        vehicles = get_vehicle_manager().vehicles
         if not vehicles:
             return jsonify({"error": "No vehicles found"}), 404
 
@@ -317,6 +398,8 @@ def list_vehicles():
             "action": "Open Kia app and complete 2FA"
         }), 401
 
+    except SetupRequired as e:
+        return _handle_setup_required(e)
     except Exception as e:
         return jsonify({"error": str(e)}), 500
 
@@ -324,7 +407,7 @@ def list_vehicles():
 @app.route("/start_climate", methods=["POST"])
 def start_climate():
     if not authorize_request():
-        return jsonify({"error": "Unauthorized"}), 403
+        return jsonify({"error": "Unauthorized"}), 401
 
     try:
         refresh_and_sync()
@@ -335,7 +418,7 @@ def start_climate():
             duration=10
         )
 
-        result = vehicle_manager.start_climate(vehicle_id, climate_options)
+        result = get_vehicle_manager().start_climate(vehicle_id, climate_options)
 
         return jsonify({
             "status": "climate_started",
@@ -349,6 +432,8 @@ def start_climate():
             "action": "Open Kia app and complete 2FA"
         }), 401
 
+    except SetupRequired as e:
+        return _handle_setup_required(e)
     except Exception as e:
         return jsonify({"error": str(e)}), 500
 
@@ -356,13 +441,13 @@ def start_climate():
 @app.route("/stop_climate", methods=["POST"])
 def stop_climate():
     if not authorize_request():
-        return jsonify({"error": "Unauthorized"}), 403
+        return jsonify({"error": "Unauthorized"}), 401
 
     try:
         refresh_and_sync()
         vehicle_id = get_vehicle_id()
 
-        result = vehicle_manager.stop_climate(vehicle_id)
+        result = get_vehicle_manager().stop_climate(vehicle_id)
 
         return jsonify({
             "status": "climate_stopped",
@@ -376,6 +461,8 @@ def stop_climate():
             "action": "Open Kia app and complete 2FA"
         }), 401
 
+    except SetupRequired as e:
+        return _handle_setup_required(e)
     except Exception as e:
         return jsonify({"error": str(e)}), 500
 
@@ -383,13 +470,13 @@ def stop_climate():
 @app.route("/unlock_car", methods=["POST"])
 def unlock_car():
     if not authorize_request():
-        return jsonify({"error": "Unauthorized"}), 403
+        return jsonify({"error": "Unauthorized"}), 401
 
     try:
         refresh_and_sync()
         vehicle_id = get_vehicle_id()
 
-        result = vehicle_manager.unlock(vehicle_id)
+        result = get_vehicle_manager().unlock(vehicle_id)
 
         return jsonify({
             "status": "car_unlocked",
@@ -403,6 +490,8 @@ def unlock_car():
             "action": "Open Kia app and complete 2FA"
         }), 401
 
+    except SetupRequired as e:
+        return _handle_setup_required(e)
     except Exception as e:
         return jsonify({"error": str(e)}), 500
 
@@ -410,14 +499,14 @@ def unlock_car():
 # @app.route("/lock_car", methods=["POST"])
 # def lock_car():
 #     if not authorize_request():
-#         return jsonify({"error": "Unauthorized"}), 403
+#         return jsonify({"error": "Unauthorized"}), 401
 
 #     try:
 #         refresh_and_sync()
 #         vehicle_id = get_vehicle_id()
         
         # Issue the mechanical lock command
-#         result = vehicle_manager.lock(vehicle_id)
+#         result = get_vehicle_manager().lock(vehicle_id)
 
 #     except AuthenticationError as e:
 #         return jsonify({
@@ -437,7 +526,7 @@ def unlock_car():
 @app.route("/lock_car", methods=["POST"])
 def lock_car():
     if not authorize_request():
-        return jsonify({"error": "Unauthorized"}), 403
+        return jsonify({"error": "Unauthorized"}), 401
 
     stage = "starting"
 
@@ -449,7 +538,7 @@ def lock_car():
         vehicle_id = get_vehicle_id()
 
         stage = "sending_lock_command"
-        result = vehicle_manager.lock(vehicle_id)
+        result = get_vehicle_manager().lock(vehicle_id)
 
         return jsonify({
             "status": "lock_command_completed",
@@ -464,6 +553,8 @@ def lock_car():
             "message": str(e)
         }), 401
 
+    except SetupRequired as e:
+        return _handle_setup_required(e)
     except Exception as e:
         return jsonify({
             "status": "lock_result_unknown",
@@ -479,12 +570,12 @@ def lock_car():
 @app.route("/vehicle_status", methods=["GET"])
 def vehicle_status():
     if not authorize_request():
-        return jsonify({"error": "Unauthorized"}), 403
+        return jsonify({"error": "Unauthorized"}), 401
 
     try:
         refresh_and_sync()
         vehicle_id = get_vehicle_id()
-        vehicle = vehicle_manager.get_vehicle(vehicle_id)
+        vehicle = get_vehicle_manager().get_vehicle(vehicle_id)
 
         return jsonify({
             "status": "success",
@@ -518,6 +609,8 @@ def vehicle_status():
             "action": "Open Kia app and complete 2FA"
         }), 401
 
+    except SetupRequired as e:
+        return _handle_setup_required(e)
     except Exception as e:
         return jsonify({
             "error": "Unable to retrieve vehicle status",
@@ -531,7 +624,7 @@ def auto_lock():
             "status": "error",
             "action": "not_authorized",
             "message": "Authorization failed."
-        }), 403
+        }), 401
 
     stage = "starting"
 
@@ -542,7 +635,7 @@ def auto_lock():
 
         stage = "getting_vehicle"
         vehicle_id = get_vehicle_id()
-        vehicle = vehicle_manager.get_vehicle(vehicle_id)
+        vehicle = get_vehicle_manager().get_vehicle(vehicle_id)
 
         engine_is_running = bool(
             getattr(vehicle, "engine_is_running", False)
@@ -584,7 +677,7 @@ def auto_lock():
 
         # Vehicle is off and unlocked, so send the lock command.
         stage = "sending_lock_command"
-        result = vehicle_manager.lock(vehicle_id)
+        result = get_vehicle_manager().lock(vehicle_id)
 
         return jsonify({
             "status": "success",
@@ -625,6 +718,8 @@ def auto_lock():
             "details": str(e)
         }), 401
 
+    except SetupRequired as e:
+        return _handle_setup_required(e)
     except Exception as e:
         return jsonify({
             "status": "warning",
@@ -639,34 +734,87 @@ def auto_lock():
             "details": str(e)
         }), 202
 
+def _save_session(token):
+    redis_client.set(
+        CREDENTIALS_KEY,
+        {"refresh_token": token.refresh_token, "device_id": token.device_id},
+    )
+
+
+def _load_pending_otp():
+    pending = redis_client.get(OTP_PENDING_KEY)
+    if isinstance(pending, str):
+        try:
+            pending = json.loads(pending)
+        except ValueError:
+            pending = None
+    return pending if isinstance(pending, dict) else None
+
+
+def _restore_pending_otp():
+    """Rebuild the in-memory OTP challenge on whichever instance handles this request."""
+    pending = _load_pending_otp()
+    if not pending or not pending.get("otp_key"):
+        raise SetupRequired(
+            "No pending OTP login found (it may have expired after 15 minutes).",
+            {"next_step": "POST /otp_start first."},
+            status_code=409,
+        )
+    vm = get_vehicle_manager()
+    vm.otp_request = OTPRequest(
+        request_id=pending.get("request_id"),
+        otp_key=pending.get("otp_key"),
+        has_email=pending.get("has_email"),
+        has_sms=pending.get("has_sms"),
+        email=None,
+        sms=None,
+    )
+    if pending.get("device_id"):
+        vm.api.device_id = pending["device_id"]
+    return vm
+
+
 @app.route("/otp_start", methods=["POST"])
 def kia_otp_start():
     if not authorize_request():
-        return jsonify({"error": "Unauthorized"}), 403
+        return jsonify({"error": "Unauthorized"}), 401
 
     try:
-        result = vehicle_manager.login()
+        _require_config()
+        vm = get_vehicle_manager()
+        result = vm.login()
 
         if result is True:
-            token = vehicle_manager.token
-
+            token = vm.token
+            if not token or not token.refresh_token or not token.device_id:
+                raise RuntimeError("Kia returned incomplete credentials")
+            _save_session(token)
             return jsonify({
                 "status": "authenticated",
                 "otp_required": False,
-                "refresh_token": token.refresh_token,
-                "device_id": token.device_id,
-                "valid_until": str(token.valid_until)
+                "session_saved_to_redis": True,
+                "message": "Kia login completed without OTP. Session saved to Redis.",
             }), 200
 
         if isinstance(result, OTPRequest):
+            redis_client.set(
+                OTP_PENDING_KEY,
+                {
+                    "otp_key": result.otp_key,
+                    "request_id": result.request_id,
+                    "device_id": vm.api.device_id,
+                    "has_email": result.has_email,
+                    "has_sms": result.has_sms,
+                },
+                ex=900,
+            )
             return jsonify({
                 "status": "otp_required",
                 "otp_required": True,
                 "has_email": result.has_email,
                 "has_sms": result.has_sms,
-                "email": result.email,
-                "sms": result.sms,
-                "request_id": result.request_id
+                "message": "Kia requires a one-time code. Next: POST /otp_send.",
+                "next_step": "POST /otp_send with JSON {\"method\": \"email\"} (or \"sms\"), then POST /otp_verify with JSON {\"otp\": \"<code>\"}.",
             }), 200
 
         return jsonify({
@@ -674,49 +822,59 @@ def kia_otp_start():
             "message": "Unexpected login result."
         }), 500
 
+    except SetupRequired as e:
+        return _handle_setup_required(e)
     except Exception as e:
         return jsonify({
             "status": "error",
             "error_type": type(e).__name__,
-            "message": str(e)
-        }), 500
+            "message": "Kia login failed. Check KIA_USERNAME / KIA_PASSWORD in Vercel.",
+        }), 502
 
 
 @app.route("/otp_send", methods=["POST"])
 def kia_otp_send():
     if not authorize_request():
-        return jsonify({"error": "Unauthorized"}), 403
+        return jsonify({"error": "Unauthorized"}), 401
 
     try:
+        _require_config()
         data = request.get_json(silent=True) or {}
         method = str(data.get("method", "email")).lower()
 
         if method == "sms":
             notify_type = OTP_NOTIFY_TYPE.SMS
         else:
+            method = "email"
             notify_type = OTP_NOTIFY_TYPE.EMAIL
 
-        vehicle_manager.send_otp(notify_type)
+        vm = _restore_pending_otp()
+        vm.send_otp(notify_type)
 
         return jsonify({
             "status": "success",
-            "message": f"OTP sent by {method}."
+            "otp_sent": True,
+            "message": f"OTP sent by {method}.",
+            "next_step": "POST /otp_verify with JSON {\"otp\": \"<code from Kia>\"}.",
         }), 200
 
+    except SetupRequired as e:
+        return _handle_setup_required(e)
     except Exception as e:
         return jsonify({
             "status": "error",
             "error_type": type(e).__name__,
-            "message": str(e)
-        }), 500
+            "message": "Could not send the OTP. Run POST /otp_start again.",
+        }), 502
 
 
 @app.route("/otp_verify", methods=["POST"])
 def kia_otp_verify():
     if not authorize_request():
-        return jsonify({"error": "Unauthorized"}), 403
+        return jsonify({"error": "Unauthorized"}), 401
 
     try:
+        _require_config()
         data = request.get_json(silent=True) or {}
         otp_code = str(data.get("otp", "")).strip()
 
@@ -726,46 +884,40 @@ def kia_otp_verify():
                 "message": "Missing OTP code."
             }), 400
 
-        vehicle_manager.verify_otp_and_complete_login(otp_code)
+        vm = _restore_pending_otp()
+        vm.verify_otp_and_complete_login(otp_code)
 
-        token = vehicle_manager.token
-        
-        # Save newly authenticated credentials in Redis.
-        # Do not report success if persistence fails.
-        if redis_client is None:
-            raise RuntimeError("Redis is unavailable")
+        token = vm.token
 
-        if not token.refresh_token or not token.device_id:
+        if not token or not token.refresh_token or not token.device_id:
             raise RuntimeError("Kia returned incomplete credentials")
 
-        redis_client.set(
-            "kia:auth:credentials",
-            {
-                "refresh_token": token.refresh_token,
-                "device_id": token.device_id
-            }
-        )
+        _save_session(token)
+        try:
+            redis_client.delete(OTP_PENDING_KEY)
+        except Exception:
+            pass
 
         return jsonify({
             "status": "success",
-            "message": "OTP verified and Kia login completed.",
-            "refresh_token": token.refresh_token,
-            "device_id": token.device_id,
-            "valid_until": str(token.valid_until)
+            "session_saved_to_redis": True,
+            "message": "OTP verified and Kia login completed. Session saved to Redis.",
         }), 200
 
+    except SetupRequired as e:
+        return _handle_setup_required(e)
     except Exception as e:
         return jsonify({
             "status": "error",
             "error_type": type(e).__name__,
-            "message": str(e)
-        }), 500
+            "message": "OTP verification failed. Check the newest code, or run POST /otp_start again.",
+        }), 502
 
 
 @app.route("/redis_status", methods=["GET"])
 def redis_status():
     if not authorize_request():
-        return jsonify({"error": "Unauthorized"}), 403
+        return jsonify({"error": "Unauthorized"}), 401
 
     if redis_client is None:
         return jsonify({
@@ -780,6 +932,8 @@ def redis_status():
             "redis": result
         }), 200
 
+    except SetupRequired as e:
+        return _handle_setup_required(e)
     except Exception:
         return jsonify({
             "status": "error",
@@ -790,7 +944,7 @@ def redis_status():
 @app.route("/redis_auth_status", methods=["GET"])
 def redis_auth_status():
     if not authorize_request():
-        return jsonify({"error": "Unauthorized"}), 403
+        return jsonify({"error": "Unauthorized"}), 401
 
     if redis_client is None:
         return jsonify({
@@ -825,6 +979,8 @@ def redis_auth_status():
             )
         }), 200
 
+    except SetupRequired as e:
+        return _handle_setup_required(e)
     except Exception:
         return jsonify({
             "status": "error",
@@ -836,7 +992,7 @@ def redis_auth_status():
 @app.route("/force_vehicle_refresh", methods=["POST"])
 def force_vehicle_refresh():
     if not authorize_request():
-        return jsonify({"error": "Unauthorized"}), 403
+        return jsonify({"error": "Unauthorized"}), 401
 
     if redis_client is None:
         return jsonify({
@@ -861,7 +1017,7 @@ def force_vehicle_refresh():
 
         refresh_and_sync()
         vehicle_id = get_vehicle_id()
-        vehicle = vehicle_manager.get_vehicle(vehicle_id)
+        vehicle = get_vehicle_manager().get_vehicle(vehicle_id)
 
         before = {
             "engine_is_running": vehicle.engine_is_running,
@@ -869,11 +1025,11 @@ def force_vehicle_refresh():
             "last_updated_at": str(vehicle.last_updated_at)
         }
 
-        vehicle_manager.force_refresh_vehicle_state(vehicle_id)
+        get_vehicle_manager().force_refresh_vehicle_state(vehicle_id)
 
         # Re-read the cached state after requesting refresh.
-        vehicle_manager.update_vehicle_with_cached_state(vehicle_id)
-        vehicle = vehicle_manager.get_vehicle(vehicle_id)
+        get_vehicle_manager().update_vehicle_with_cached_state(vehicle_id)
+        vehicle = get_vehicle_manager().get_vehicle(vehicle_id)
 
         return jsonify({
             "status": "success",
@@ -886,12 +1042,33 @@ def force_vehicle_refresh():
             }
         }), 200
 
+    except SetupRequired as e:
+        return _handle_setup_required(e)
     except Exception as e:
         return jsonify({
             "status": "error",
             "error_type": type(e).__name__,
             "message": "Forced vehicle refresh failed."
         }), 500
+
+@app.errorhandler(SetupRequired)
+def _handle_setup_required(e):
+    return jsonify({
+        "status": "setup_required",
+        "message": e.message,
+        **e.details,
+    }), e.status_code
+
+
+@app.errorhandler(404)
+def _handle_404(e):
+    return jsonify({"status": "error", "message": "Not found"}), 404
+
+
+@app.errorhandler(405)
+def _handle_405(e):
+    return jsonify({"status": "error", "message": "Method not allowed"}), 405
+
 
 # =========================
 # App Entry
